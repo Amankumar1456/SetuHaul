@@ -1,657 +1,189 @@
-# SetuHaul — Complete Project Documentation
-**Single Source of Truth for Architecture, Flows, and System Design**
+<p align="center"><img src="docs/assets/banner.png" alt="SetuHaul — conversational freight-exception agent" width="100%"></p>
 
-*Last Updated: 2026-08-18*
-*Project Version: 1.1.0*
+<h1 align="center">SetuHaul</h1>
+<p align="center"><b>A LangGraph agent that lets truck drivers report delays in plain chat and get rebooked into a feasible warehouse dock slot. The LLM handles the conversation; deterministic code makes every allocation decision.</b></p>
 
----
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white" alt="Python 3.11">
+  <img src="https://img.shields.io/badge/LangGraph-ReAct%20agent-1C3C3C" alt="LangGraph">
+  <img src="https://img.shields.io/badge/FastAPI-backend-009688?logo=fastapi&logoColor=white" alt="FastAPI">
+  <img src="https://img.shields.io/badge/Redis-atomic%20holds-DC382D?logo=redis&logoColor=white" alt="Redis">
+  <img src="https://img.shields.io/badge/Supabase-Postgres-3FCF8E?logo=supabase&logoColor=white" alt="Supabase">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
+  <img src="https://img.shields.io/badge/status-prototype-orange" alt="Status: prototype">
+</p>
 
-## 📋 Table of Contents
+<p align="center"><a href="#architecture">Architecture</a> · <a href="#design-decisions">Design decisions</a> · <a href="#evaluation">Evaluation</a> · <a href="#failure-modes--limitations">Limitations</a> · <a href="#quickstart">Quickstart</a></p>
 
-1. [Project Overview](#project-overview)
-2. [Architecture Overview](#architecture-overview)
-3. [Technology Stack](#technology-stack)
-4. [System Components](#system-components)
-5. [Database Schema](#database-schema)
-6. [API Endpoints](#api-endpoints)
-7. [Agent Tools & Capabilities](#agent-tools--capabilities)
-8. [Data Flows](#data-flows)
-9. [Workflows](#workflows)
-10. [Deployment & Configuration](#deployment--configuration)
-11. [Frontend Architecture](#frontend-architecture)
-12. [Key Concepts & Terminology](#key-concepts--terminology)
-13. [Known Issues & Planned Improvements](#known-issues--planned-improvements)
+## TL;DR
 
----
+- **Problem:** When a truck breaks down or hits traffic, the driver has to phone dispatch, and dispatch has to find another dock slot by hand. Drivers text informally, often mixing Hindi and English.
+- **What I built:** a chat agent (LangGraph ReAct, Llama 3.3 70B via OpenRouter) that understands the driver's message. It then calls deterministic tools to find, hold, revalidate and book a new slot, and escalates to humans when capacity is contested.
+- **Key engineering:** two drivers can't claim the same slot. Holds are atomic Redis `SET NX EX` locks with a 120 s expiry, and every booking re-checks feasibility before it writes.
+- **Proof today:** a concurrency test suite (`test/test_concurrency.py`), a 3-thread stress script, and LangSmith traces tagged `race-won` / `race-lost`. End-to-end task-success and latency are **not yet measured** (see [Evaluation](#evaluation)).
+- **Stack:** Python 3.11 · LangGraph · LangChain · FastAPI · Redis · Supabase (Postgres) · LangSmith · React (TanStack) · Railway
 
-## Project Overview
+## Demo
 
-### What is SetuHaul?
+> 🎥 **A screen recording of the real app is in progress.** (A separate concept-explainer video exists, but it's AI-generated slides, not a recording of the app, so it isn't shown here.)
+>
+> What you'll see once recorded: a driver logs in → types *"truck breakdown, 2 hours late"* → the agent asks one clarifying question → shows 3 ranked slots with reasons → driver says "yes" → booking is created as `PENDING_CONFIRMATION` → the ops dashboard shows the new appointment and any escalations.
 
-**SetuHaul** is an AI-powered **driver exception management and dock slot coordination system** for freight logistics in North and West India. The system uses an intelligent agent (LLM-based) to:
+## The problem
 
-- **Handle driver delays** — When a truck is running late, the driver sends a message to the agent
-- **Rebook dock slots** — The agent finds available warehouse slots that fit the new ETA
-- **Coordinate with warehouses** — Manages confirmation and negotiation of appointments
-- **Escalate exceptions** — Routes complex issues to human operations coordinators
-- **Provide ops visibility** — Real-time dashboard for operations managers
+Warehouses run on fixed dock appointments. When a truck is late, its slot is wasted and the next free slot has to be found manually. Dispatchers juggle phone calls, a planning system and the physical yard, and those three sources disagree. Drivers won't fill in forms; they send short, informal messages. The real risk isn't understanding the message. It's **letting a language model hand out scarce dock capacity**: an LLM that "decides" who gets a slot is neither auditable nor fair, and under concurrent requests it can double-book.
 
-### Core Problems Solved
+## What it does
 
-| Problem | Solution |
-|---------|----------|
-| Driver gets stuck in traffic, misses appointment | Agent finds next available slot, rebooking is automatic |
-| No human available at night to handle delay calls | Conversational AI agent runs 24/7, handles ~80% of cases |
-| Manual slot coordination is error-prone | Database + Redis holds ensure race-free concurrent bookings |
-| Ops team has no real-time visibility | Live dashboard shows queue, escalations, holds, active threads |
-| Drivers communicate in Hinglish/casual language | Agent understands informal messages in Hindi/English mix |
+- **Understands informal driver messages** and classifies the exception: mechanical failure, sickness, traffic, police checkpoint, facility blocked or a generic delay.
+- **Pulls facts before answering.** It always calls `lookup_driver_context` first (active shipment, appointment, facility, latest ETA).
+- **Presents ranked dock slots** from a deterministic allocation policy that scores priority, time fit and congestion, and explains *why* slot #1 is recommended.
+- **Holds the slot while the driver decides.** An atomic Redis lock with a 120 s expiry stops another driver taking it.
+- **Revalidates before booking**, so a slot that was shown but has since been taken is rejected with a clear message.
+- **Escalates to humans** when there are no feasible slots, inputs contradict each other, or capacity is contested.
+- **Ops dashboard** for queue, active holds, escalations, yard and slot views per warehouse.
 
-### Target Users
+## Architecture
 
-1. **Drivers** — Use chat interface to report delays and get rebookings
-2. **Operations Coordinators** — Manage escalations and verify bookings
-3. **Warehouse Managers** — Confirm/reject appointments via system
-4. **Dispatch Team** — Monitor fleet status in real-time
-
----
-
-## Architecture Overview
-
-### High-Level System Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                         CLIENT LAYER                             │
-├──────────────────────┬──────────────────────┬───────────────────┤
-│  React Frontend      │  HTML Portal         │  Ops Dashboard    │
-│  (Railway Service 2) │  (index.html)        │  (dashboard.html) │
-│  TanStack + Nitro    │  Driver Login        │  HTML + JS        │
-└──────────────────────┴──────────────────────┴───────────────────┘
-                              ↓
-┌─────────────────────────────────────────────────────────────────┐
-│                    FASTAPI WEB SERVER                            │
-│              (Railway Service 1 — Python Backend)                │
-├──────────────────┬──────────────────┬──────────────────────────┤
-│  Chat Endpoint   │  Auth Endpoints  │  Operations Endpoints    │
-│  POST /chat      │  POST /auth/login│  GET /ops/queue          │
-│  POST /ops/chat  │  GET /driver/*   │  GET /ops/holds          │
-│                  │                  │  GET /ops/escalations    │
-│                  │                  │  GET /ops/threads        │
-│                  │                  │  GET /ops/slots/{id}     │
-└──────────────────┴──────────────────┴──────────────────────────┘
-                              ↓
-┌─────────────────────────────────────────────────────────────────┐
-│                     AGENT ORCHESTRATION                          │
-│                     (app/agent.py)                               │
-│  ┌────────────────────────────────────────────────────────────┐ │
-│  │ LLM: Groq (llama-3.3-70b-versatile) via LangChain         │ │
-│  │ Framework: LangGraph ReAct Agent                           │ │
-│  │ Tracing: LangSmith                                         │ │
-│  │ Tools: 6 deterministic functions (no AI guessing)          │ │
-│  └────────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
-              ↓                               ↓
-    ┌─────────────────────┐      ┌──────────────────────────┐
-    │  PERSISTENT STORAGE │      │  TRANSIENT STATE         │
-    │  Supabase           │      │  Redis (WSL2 / Railway)  │
-    │  (PostgreSQL)       │      ├──────────────────────────┤
-    ├─────────────────────┤      │ • Slot Holds (2 min TTL) │
-    │ • Drivers           │      │ • Conversation Memory    │
-    │ • Shipments         │      │   (1 hour TTL)           │
-    │ • Facilities/Docks  │      └──────────────────────────┘
-    │ • Appointment Slots │
-    │ • Appointments      │
-    │ • ETA Updates       │
-    │ • Chat Threads      │
-    │ • Chat Messages     │
-    │ • Escalations       │
-    └─────────────────────┘
+```mermaid
+flowchart LR
+    D["Driver<br/>(chat UI)"] -->|message| API["FastAPI<br/>/chat, /chat/stream"]
+    OPS["Ops team<br/>(dashboard)"] -->|queue, holds, escalations| API
+    API --> AG["LangGraph ReAct agent<br/>Llama 3.3 70B via OpenRouter<br/>temperature 0"]
+    AG -->|tool calls| T["Deterministic tools<br/>lookup · feasible slots · hold<br/>confirm · release · escalate"]
+    T --> AL["Allocation policy<br/>allocation.py<br/>(no LLM)"]
+    T --> FE["Feasibility checks<br/>feasibility.py"]
+    T -->|SET NX EX 120s| R[("Redis<br/>slot holds +<br/>conversation memory")]
+    T -->|read / write| DB[("Supabase Postgres<br/>drivers · shipments · slots<br/>appointments · decisions")]
+    AG -.->|every run traced| LS["LangSmith"]
 ```
 
----
+**The boundary that matters:** the LLM can extract intent, ask questions, call tools and explain results. It **cannot** choose a slot, override the ranking, claim a booking is confirmed, or decide between competing shipments. Those rules live in the system prompt *and* in code: ranking comes from `allocation.py`, and booking goes through `confirm_booking_tool`, which revalidates.
 
-## Technology Stack
+## How a request flows
 
-### Backend
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Driver
+    participant Agent as LangGraph agent
+    participant Tools as Tools (deterministic)
+    participant Redis
+    participant DB as Supabase
 
-| Layer | Technology | Purpose |
-|-------|-----------|---------| 
-| **Web Framework** | FastAPI | REST API server, request routing |
-| **LLM Provider** | Groq API (llama-3.3-70b-versatile) | Fast, free-tier LLM |
-| **Agent Framework** | LangChain 1.x + LangGraph | ReAct agent, tool management |
-| **Observability** | LangSmith | Trace every agent step |
-| **Database** | Supabase (PostgreSQL) | Persistent storage |
-| **Cache/State** | Redis | Slot holds, conversation memory |
-| **Server** | Uvicorn | ASGI application server |
-| **Language** | Python 3.11 | All backend code |
-
-### Frontend
-
-| Layer | Technology | Purpose |
-|-------|-----------|---------| 
-| **React App** | TanStack Start + Nitro | Full-stack React framework |
-| **HTML Portal** | HTML5 + Vanilla JS | Driver login + chat fallback |
-| **Dashboard** | HTML5 + Vanilla JS | Operations visibility |
-| **Styling** | Tailwind CSS (React) / Inline CSS (HTML) | UI styling |
-
-### DevOps & Deployment
-
-| Component | Technology | Purpose |
-|-----------|-----------|---------| 
-| **Backend Hosting** | Railway (Service 1) | Python FastAPI server |
-| **Frontend Hosting** | Railway (Service 2) | React/Nitro app |
-| **Version Control** | Git + GitHub | Code versioning |
-| **Environment** | Railway env vars + .env | Configuration secrets |
-
-### Observability
-
-| Tool | Purpose |
-|------|---------| 
-| **LangSmith** | Trace every agent step, see reasoning, debug tool calls |
-| **Uvicorn Logging** | Server-side request/response logging |
-| **Supabase Dashboard** | Monitor database, run SQL queries |
-| **FastAPI /docs** | Interactive API testing (Swagger UI) |
-
----
-
-## System Components
-
-### 1. Web Server (`app/main.py`)
-
-**Key endpoints**:
-- `POST /chat` — Driver chat with agent
-- `POST /ops/chat` — Ops assistant chat (dashboard)
-- `POST /auth/login` — Driver authentication
-- `GET /driver/{driver_id}` — Driver lookup
-- `GET /driver/shipments/{driver_id}` — Active shipments
-- `GET /ops/queue` — All active shipments
-- `GET /ops/holds` — Active Redis holds
-- `GET /ops/slots/{facility_id}` — Dock schedule
-- `GET /ops/escalations` — Open escalations
-- `GET /ops/threads` — Active chat threads
-- `GET /ops/verify/{shipment_id}` — Ground truth booking check
-
-**Important**: `app = FastAPI()` must be defined BEFORE `app.add_middleware()` — ordering matters.
-
-### 2. Agent Orchestrator (`app/agent.py`)
-
-- Uses `create_react_agent` from LangGraph
-- Loads conversation history from Redis on each turn
-- Saves updated history back to Redis after response
-- Also persists messages to Supabase permanently
-- `verbose=True` prints every agent step to server logs
-
-### 3. Tools Module (`app/tools.py`)
-
-6 tools available to the agent — all deterministic, no LLM guessing inside:
-
-| Tool | Purpose |
-|------|---------|
-| `lookup_driver_context` | Get driver + shipment + appointment facts |
-| `get_feasible_slots_tool` | Find available slots after ETA (IST formatted) |
-| `hold_slot_tool` | 2-minute Redis soft lock on a slot |
-| `confirm_booking_tool` | Book appointment + save ETA update |
-| `release_hold_tool` | Release Redis hold |
-| `escalate_to_human` | Create escalation in DB + ops dashboard |
-
-### 4. Database Layer (`app/database.py`)
-
-Supabase PostgreSQL queries. Key functions:
-- `get_driver()`, `get_driver_shipments()`
-- `get_shipment()`, `get_current_appointment()`
-- `get_latest_eta()`, `get_facility_checkin()`
-- `get_feasible_slots()` — excludes already-booked slots
-- `book_appointment()` — marks old as not-current, creates new
-- `save_eta_update()`, `save_chat_message()`
-- `get_or_create_thread()`, `save_escalation()`
-
-### 5. Redis Client (`app/redis_client.py`)
-
-**Slot Holds** (key: `hold:{slot_id}`):
-- `place_hold()` — atomic SET NX EX 120
-- `get_hold()`, `release_hold()`
-- `is_slot_held_by_other()` — used by slot search
-- `get_all_active_holds()` — for ops dashboard
-
-**Conversation Memory** (key: `conversation:{thread_id}`):
-- `save_conversation()`, `get_conversation()`
-- `clear_conversation()` — on thread close
-- 1-hour TTL
-
----
-
-## Database Schema
-
-### Core Tables
-
-#### **drivers**
-```
-driver_id (PK), driver_name, phone, carrier_id,
-licence_number, home_base_city, driver_status
+    Driver->>Agent: "truck breakdown, 2 hours late"
+    Agent->>Tools: lookup_driver_context(driver_id)
+    Tools->>DB: shipment, appointment, facility
+    Agent->>Tools: get_feasible_slots_tool(shipment, facility, new ETA, dock type)
+    Tools-->>Agent: ranked slots + reasons (allocation policy)
+    Agent->>Tools: hold_slot_tool(slot #1)
+    Tools->>Redis: SET hold:{slot} NX EX 120
+    Agent-->>Driver: 3 options, #1 recommended because…
+    Driver->>Agent: "yes, first one"
+    Agent->>Tools: confirm_booking_tool(slot, ...)
+    Tools->>DB: revalidate slot is still feasible
+    Tools->>Redis: still not held by another shipment?
+    alt still free
+        Tools->>DB: save ETA, create appointment (PENDING_CONFIRMATION)
+        Tools->>Redis: release hold
+        Agent-->>Driver: booked, awaiting warehouse sign-off
+    else taken meanwhile
+        Tools-->>Agent: rejected (stale slot)
+        Agent-->>Driver: slot was taken, here are new options
+    end
 ```
 
-#### **shipments**
-```
-shipment_id (PK), driver_id (FK), vehicle_id (FK),
-destination_facility_id (FK), priority_code,
-current_status, required_dock_type,
-expected_unload_min, cargo_desc, original_eta_ts
-```
+## Design decisions
 
-#### **appointment_slots**
-```
-slot_id (PK), facility_id (FK), dock_id (FK),
-dock_type, slot_start_ts, slot_end_ts,
-slot_status, block_reason
-```
+| Decision | Alternatives considered | Why this one | Trade-off accepted |
+|---|---|---|---|
+| **The LLM never allocates capacity.** Ranking comes from a rule-based scorer (`allocation.py`). | Let the LLM pick the "best" slot | Auditable, repeatable and fair; the same input gives the same ranking, with machine-readable reasons | Less flexible for unusual cases, which are escalated to humans instead |
+| **Atomic Redis `SET key NX EX 120` for holds** | Check-then-set (the original race), DB row locks, optimistic versioning only | One atomic operation, so two concurrent requests can't both win; expiry frees abandoned holds automatically | Holds live in memory: if Redis restarts, active holds are lost (bookings in Postgres are not) |
+| **Revalidate at confirm time**, not just when slots are shown | Trust the slot list shown earlier | Slots go stale between "shown" and "yes"; revalidation turns a silent double-booking into a clear retry | An extra DB round trip per booking |
+| **Bookings are `PENDING_CONFIRMATION`, not `CONFIRMED`** | Auto-confirm | The warehouse keeps the final say; the agent is told never to claim "confirmed" | One more human step |
+| **OpenRouter as the model gateway** (Llama 3.3 70B, temperature 0) | Call one provider directly | Swap models through config (`OPENROUTER_MODEL`) without code changes | An extra network hop, and dependence on a third-party gateway |
+| **LangSmith traces with `race-won` / `race-lost` tags** | Plain logs | Concurrency outcomes are searchable per scenario, so a race can be replayed and inspected | Tracing overhead and a SaaS dependency |
 
-#### **appointments**
-```
-appointment_id (PK), shipment_id (FK), slot_id (FK),
-appointment_status, booking_source, is_current,
-booked_at, confirmed_at, cancelled_at,
-cancellation_reason
-```
+## Evaluation
 
-#### **eta_updates**
-```
-eta_update_id (PK), shipment_id (FK),
-source_type, declared_eta_ts, confidence_code,
-note, created_at
-```
+| What | Status | How to reproduce |
+|---|---|---|
+| Hold atomicity, same-shipment refresh, held-by-other checks | Unit tests written (`TestRedisAtomicity`) | `pytest test/test_concurrency.py` (needs a running Redis) |
+| Allocation ranking and explainable reasons | Unit tests written (`TestAllocationPolicy`) | same file |
+| Stale-slot and double-booking feasibility checks | Unit tests with mocked Supabase (`TestFeasibilityValidation`, `TestConcurrencyScenarios`, `TestIdempotency`) | same file |
+| Agent boundary rules (no self-allocation, no false "confirmed") | Unit tests written (`TestAgentBoundaryEnforcement`) | same file |
+| 3 drivers racing for one slot | Stress script; outcome visible in LangSmith | `python -m app.stress_test_hold` |
+| **End-to-end task success** on scripted driver conversations | **Not yet measured** | Planned: 30 scripted scenarios (6 exception types × 5), scored on correct shipment, correct slot rank shown, no false "confirmed", correct escalation |
+| **Latency (p50 / p95) and cost per resolved exception** | **Not yet measured** | Planned: from LangSmith run data over the same 30 scenarios |
 
-#### **driver_exceptions** (escalations)
-```
-exception_id (PK), shipment_id (FK), driver_id (FK),
-thread_id (FK), exception_type, reported_at,
-exception_status, notes, dedupe_key
-```
+## Failure modes & limitations
 
-#### **chat_threads**
-```
-thread_id (PK), driver_id (FK), shipment_id (FK),
-opened_at, closed_at, thread_status, thread_intent
-```
+- **`release_hold` is check-then-delete** (GET, then DEL). If a hold expires and another driver takes the slot in between, the first release could delete the second driver's hold. Fix: an atomic compare-and-delete Lua script.
+- **`get_all_active_holds` uses `KEYS hold:*`.** That's fine for a demo, but it blocks Redis at scale. Fix: `SCAN`.
+- **Exception classification is keyword-based** (`intent_detector.py`), so unusual phrasing falls back to `GENERIC_DELAY` and the agent has to ask.
+- **Demo-grade auth:** driver ID + phone number match, with no session token. Not production-safe.
+- **Holds don't survive a Redis restart.** Postgres bookings do.
+- **The hosted demo (Railway) is currently offline.** Run it locally with the steps below.
+- **No end-to-end evaluation yet** (see above). Claims are limited to what the tests and traces show.
 
-#### **chat_messages**
-```
-message_id (PK), thread_id (FK),
-sender_type (DRIVER|AGENT|OPS|WAREHOUSE),
-message_text, created_at
-```
+## Quickstart
 
-#### **facilities**
-```
-facility_id (PK), facility_name, city, state,
-open_time, close_time, no_show_grace_min, last_start_min
-```
-
-#### **docks**
-```
-dock_id (PK), facility_id (FK), dock_code,
-dock_type (STANDARD|REEFER|HEAVY),
-refrigerated, max_weight_kg, dock_status
-```
-
----
-
-## API Endpoints
-
-### Chat
-
-#### **POST /chat**
-```json
-Request:  { "driver_id": "DRV006", "message": "90 min late" }
-Response: { "driver_id": "DRV006", "response": "...", "thread_id": "THR-..." }
-```
-
-#### **POST /ops/chat**
-Same shape — used by dashboard ops assistant. Internally uses a system driver context.
-
-### Auth
-
-#### **POST /auth/login**
-```json
-Request:  { "driver_id": "DRV006", "phone": "+91-9000010006" }
-Response: { "success": true, "driver_name": "Manoj Sharma", "driver_id": "DRV006", "carrier_id": "CAR003" }
-```
-
-### Driver
-
-#### **GET /driver/{driver_id}**
-Returns full driver record.
-
-#### **GET /driver/shipments/{driver_id}**
-Returns active shipments (IN_TRANSIT, WAITING, ASSIGNED).
-
-### Ops Dashboard
-
-| Endpoint | Returns |
-|----------|---------|
-| `GET /ops/queue` | Active shipments (IN_TRANSIT, WAITING, IN_DOCK) |
-| `GET /ops/holds` | Active Redis slot holds |
-| `GET /ops/slots/{facility_id}` | All slots with appointment status |
-| `GET /ops/escalations` | Open escalations |
-| `GET /ops/threads` | Open chat threads (last 50) |
-| `GET /ops/verify/{shipment_id}` | Ground truth booking check |
-
-### Frontend Pages (HTML)
-
-| URL | Page |
-|-----|------|
-| `/portal` | Driver login |
-| `/portal/chat` | Driver chat |
-| `/dashboard` | Ops dashboard |
-
----
-
-## Agent Tools & Capabilities
-
-### Tool Execution Flow
-
-```
-Driver message → Agent reasons → picks tool → tool queries DB/Redis
-→ returns facts → agent reasons again → picks next tool or responds
-```
-
-**Key principle**: Tools are deterministic. The LLM decides WHEN to call them, but the tools themselves never guess — they query real data.
-
-### Slot Lifecycle
-
-```
-OPEN → HELD (Redis, 2 min) → PENDING_CONFIRMATION (DB) → CONFIRMED
-                ↘ RELEASED (driver changed mind or timeout)
-```
-
-### Race Condition Prevention
-
-```
-Driver A: hold_slot(SLOT-X) → Redis SET NX → SUCCESS → holds slot
-Driver B: hold_slot(SLOT-X) → Redis SET NX → FAIL → offered alternative
-```
-
----
-
-## Data Flows
-
-### Flow 1: Standard Delay Resolution
-
-```
-1. Driver: "90 min late"
-2. POST /chat → FastAPI → run_agent()
-3. Agent: lookup_driver_context(DRV006)
-   → Supabase: finds SHP1006, appointment at 10:00 AM, ETA 11:30 AM
-4. Agent: get_feasible_slots_tool(FAC-JAI-01, STANDARD, after 11:30 AM)
-   → Supabase: finds SLOT-JAI-D1-004 (12:00–13:00)
-   → Redis: confirms no hold on this slot
-5. Agent: hold_slot_tool(SLOT-JAI-D1-004, SHP1006, DRV006)
-   → Redis SET NX EX 120 → SUCCESS
-6. Agent responds: "I have a slot at 12:00 PM, Dock D1. Confirm?"
-7. Driver: "Haan, book karo"
-8. Agent: confirm_booking_tool(...)
-   → Supabase: save ETA update, create appointment PENDING_CONFIRMATION
-   → Redis: release hold
-9. Agent responds: "Slot booked. Awaiting warehouse confirmation."
-```
-
-### Flow 2: Escalation (No Slots)
-
-```
-1. Driver: "Vehicle breakdown, 5 hour delay"
-2. Agent: lookup_driver_context → finds SHP1009 CRITICAL priority
-3. Agent: get_feasible_slots_tool → no slots available (facility closes)
-4. Agent: escalate_to_human(urgency=CRITICAL, reason="No slots after ETA")
-   → Supabase: creates EXC-XXXXXXXX in driver_exceptions
-5. Agent responds: "Escalated to ops team. Reference: EXC-XXXXXXXX"
-6. Dashboard shows RED escalation card for coordinator
-```
-
-### Flow 3: Two Drivers, Same Slot
-
-```
-Driver A & B both want SLOT-JAI-D2-005 at 14:00
-  ↓
-Driver A: Redis SET NX → SUCCESS → holds slot
-Driver B: Redis SET NX → FAIL → "Slot being processed, choose another"
-  ↓
-Driver A confirms → Supabase appointment created → Redis hold released
-Driver B: slot search returns next available slot
-```
-
----
-
-## Deployment & Configuration
-
-### Environment Variables
+**Prerequisites:** Python 3.11, a Redis instance, a Supabase project, an OpenRouter API key (LangSmith optional).
 
 ```bash
-# LLM
-GROQ_API_KEY=gsk_...
-OPENROUTER_API_KEY=sk-or-...   # backup
-OPENROUTER_MODEL=anthropic/claude-3.5-sonnet
-
-# LangSmith
-LANGCHAIN_TRACING_V2=true
-LANGCHAIN_API_KEY=lsv2_pt_...
-LANGCHAIN_PROJECT=setuhaul-agent
-
-# Supabase
-SUPABASE_URL=https://xxxx.supabase.co
-SUPABASE_KEY=eyJhbGci...
-
-# Redis
-REDIS_URL=redis://localhost:6379   # local WSL2
-# or Redis Cloud URL for production
-
-# Google (optional)
-GOOGLE_API_KEY=AIza...
+git clone https://github.com/Amankumar1456/SetuHaul.git && cd SetuHaul
+python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env                                   # fill in the values
+# create tables + seed warehouses, docks, slots (run in the Supabase SQL editor, in order):
+#   database_migrations/001_create_application_layers.sql
+#   database_migrations/002_seed_warehouse_data.sql
+uvicorn app.main:app --reload
 ```
 
-### Railway Deployment
+Open `http://localhost:8000/portal` (driver chat) and `http://localhost:8000/dashboard` (ops). `GET /` returns `{"status": "SetuHaul agent is running"}`.
 
-**Service 1 — Python Backend**
-```
-Root directory:   /
-Build command:    pip install -r requirements.txt
-Start command:    uvicorn app.main:app --host 0.0.0.0 --port 8000
-Port:             8000
-```
-
-**Service 2 — React Frontend**
-```
-Root directory:   frontend/frontend-react
-Build command:    npm run build
-Start command:    npx nitro preview
-Port:             8080
-```
-
-### Local Development
-
-```bash
-# Terminal 1 — Redis (WSL2)
-sudo service redis-server start
-
-# Terminal 2 — Backend
-cd D:\FDE\Coding_projects\SetuHaul
-.venv\Scripts\activate
-uvicorn app.main:app --reload --port 8000
-
-# Terminal 3 — React frontend
-cd frontend\frontend-react
-npm run dev
-
-# URLs
-# Backend API docs: http://localhost:8000/docs
-# HTML Portal:      http://localhost:8000/portal
-# HTML Dashboard:   http://localhost:8000/dashboard
-# React App:        http://localhost:5173 (or as shown in terminal)
-```
-
-### Useful Test Credentials
-
-| Driver | ID | Phone |
-|--------|----|-------|
-| Manoj Sharma (HIGH priority, IN_TRANSIT) | DRV006 | +91-9000010006 |
-| Vikram Solanki (CRITICAL, medical supplies) | DRV009 | +91-9000010009 |
-| Deepak Saini (HIGH, REEFER dock) | DRV010 | +91-9000010010 |
-| Rajesh Kumar | DRV001 | +91-9000010001 |
-
----
-
-## Frontend Architecture
-
-### 1. React App (TanStack Start + Nitro)
-
-**Routes**:
-- `/` — Landing page
-- `/driver` — Driver workspace (login + chat)
-- `/dashboard` — Ops overview
-- `/dashboard/{warehouseId}` — Facility detail view
-
-**API Connection** (`src/lib/api.ts`):
-```typescript
-export const API_BASE = "https://setuhaul-production.up.railway.app";
-```
-
-**Current state**: UI is connected to live backend. Ops assistant uses `/ops/chat`.
-
-### 2. HTML Portal (Fallback)
-
-Served directly by FastAPI. Full login → chat flow works independently.
-
-- `/portal` — Login (driver_id + phone)
-- `/portal/chat` — Chat with agent
-- `/dashboard` — Ops dashboard (30s auto-refresh)
-
-### 3. Ops Dashboard Features
-
-- Stats row: In Transit / Waiting / In Dock / Holds / Escalations / Threads
-- Dock schedule grid (colour-coded: open/booked/held/blocked/in-progress)
-- Escalations panel (red cards)
-- Active holds panel (yellow, ~2 min countdown)
-- Chat threads panel
-- Auto-refresh every 30 seconds
-
----
-
-## Key Concepts & Terminology
-
-### Status States
-
-| Entity | States |
-|--------|--------|
-| Shipment | ASSIGNED → IN_TRANSIT → WAITING → IN_DOCK → DELIVERED |
-| Appointment | PENDING_CONFIRMATION → CONFIRMED → IN_PROGRESS → CANCELLED |
-| Slot | OPEN → BLOCKED / CLOSED |
-| Thread | OPEN → CLOSED |
-| Escalation | OPEN → RESOLVED → DISMISSED |
-
-### Priority Levels
-
-| Level | Slot Access | Example |
-|-------|------------|---------|
-| CRITICAL | First | Medical supplies, hazmat |
-| HIGH | Second | Electronics, same-day |
-| NORMAL | Third | Standard cargo |
-| LOW | Last | Bulk, flexible |
-
-### Dock Types
-
-| Type | Use Case |
-|------|----------|
-| STANDARD | General dry cargo |
-| REEFER | Temperature-controlled (dairy, pharma) |
-| HEAVY | Industrial machinery, steel |
-
-### Timing Windows
-
-| Element | Duration |
-|---------|----------|
-| Redis slot hold | 120 seconds |
-| Conversation memory (Redis) | 1 hour |
-| Dashboard auto-refresh | 30 seconds |
-
----
-
-## Known Issues & Planned Improvements
-
-### Current Known Issues
-
-| Issue | Status | Workaround |
-|-------|--------|-----------|
-| Dashboard not real-time (polling only) | Open | Manual refresh button |
-| Ops assistant "Could not reach" error | Fixed in v1.1 — `/ops/chat` endpoint added | Use `/ops/chat` not `/chat` |
-| React app uses mock data for some views | In progress | HTML portal is fully live |
-| Slot times display in UTC occasionally | Partial fix — IST conversion in tools.py | Check slot_start_ts directly |
-
-### Planned Improvements (Priority Order)
-
-1. **Driver bookings screen** — After login, driver sees current and upcoming bookings as cards. Each card has a "Help" button that opens the chat with the booking context pre-loaded (shipment_id, slot, ETA already known). This eliminates the need for the agent to ask which shipment.
-
-2. **Dashboard real-time sync** — Replace 30s polling with Supabase Realtime subscriptions. Slot changes, new escalations, and hold events push to dashboard instantly.
-
-3. **Hold countdown timer** — Live countdown on held slots in dashboard (currently shows "~2 min" static).
-
-4. **Ops assistant scoped context** — The `/ops/chat` endpoint currently uses DRV001 as a proxy. Should use a dedicated ops user with `get_ops_summary` tool access instead.
-
-5. **JWT authentication** — Replace phone verification with proper session tokens.
-
-6. **WhatsApp / SMS channel** — Drivers to use WhatsApp instead of web chat.
-
-7. **Warehouse confirmation flow** — Direct API for warehouse manager to CONFIRM or REJECT PENDING_CONFIRMATION appointments from dashboard.
-
-8. **Predictive ETA** — Auto-detect likely delays from GPS before driver reports.
-
----
-
-## Master Flow Diagram
+## Project structure
 
 ```
-Driver: "I'm 90 min late, find me a slot"
-         ↓
-    [Chat UI / React]
-         ↓  POST /chat
-    [FastAPI Server]
-         ↓
-    [LangGraph ReAct Agent]
-    LLM reasons → picks tool → observes → reasons again
-         ↓
-    ┌────────────────────────────────┐
-    │         TOOL LAYER            │
-    │  lookup_driver_context()      │  ← Supabase: who is this driver?
-    │  get_feasible_slots_tool()    │  ← Supabase + Redis: what's free?
-    │  hold_slot_tool()             │  ← Redis SET NX EX 120: reserve it
-    │  confirm_booking_tool()       │  ← Supabase: create appointment
-    │  release_hold_tool()          │  ← Redis DEL: free the hold
-    │  escalate_to_human()          │  ← Supabase: create escalation
-    └────────────────────────────────┘
-         ↓
-    [Redis] — atomic holds, conversation memory
-    [Supabase] — permanent bookings, ETAs, messages
-         ↓
-    Response → Driver sees: "Slot at 12:00 PM booked. Ref: APT-XXXX"
-         ↓
-    [Ops Dashboard] — sees new appointment, escalations, holds live
+app/
+  main.py              FastAPI routes: auth, chat (+ streaming), ops, warehouse views
+  agent.py             LangGraph ReAct agent, system prompt and LLM boundaries
+  tools.py             Tools the agent may call (lookup, slots, hold, confirm, release, escalate)
+  allocation.py        Deterministic slot scoring and ranking (no LLM)
+  feasibility.py       Revalidation of a slot against current state
+  redis_client.py      Atomic holds (SET NX EX) and conversation memory
+  intent_detector.py   Exception-type classification and follow-up questions
+  database.py          Supabase access layer
+database_migrations/   Schema + seed data
+frontend/              Static driver portal and ops dashboard served by FastAPI
+frontend/frontend-react/  React (TanStack) ops UI
+test/                  Concurrency, allocation and feasibility tests
+docs/                  Architecture deep-dive and development notes
 ```
 
----
+## Roadmap
 
-## Summary
+1. Build the 30-scenario evaluation set and publish task-success, p50/p95 latency and cost per exception.
+2. Replace check-then-delete release with an atomic Lua compare-and-delete; replace `KEYS` with `SCAN`.
+3. Record a 60–90 s product demo and restore the hosted deployment.
+4. Proper auth (OTP or signed session) for drivers.
+5. Voice channel for drivers who can't type while driving.
 
-**SetuHaul** is an **intelligent exception manager for freight logistics**:
+## What I learned
 
-1. **24/7 Availability** — Agent runs round-the-clock
-2. **Automated Rebooking** — Finds slots, holds them, books atomically
-3. **Human in Loop** — Escalates when it can't resolve safely
-4. **Real-Time Visibility** — Ops dashboard shows live facility state
-5. **Data-Driven** — All decisions verified against DB facts, never guessed
-6. **Race-Safe** — Redis prevents double-bookings under concurrent load
-7. **Multilingual** — Understands Hinglish (Hindi + English mix)
+- **My first hold logic had a race.** Check-then-set looked correct in single-user testing and broke under concurrent requests; one atomic Redis command fixed it, and the stress script and traces now prove it.
+- **Prompt rules aren't enough.** "Never allocate" in the prompt is a request; routing ranking through `allocation.py` and booking through a revalidating tool is a guarantee.
+- **Treat stale state as normal.** Anything shown to a user can be invalid by the time they answer, so the confirm step has to check again.
 
-**Core Value**: Reduces ops overhead by ~80% for standard delay cases. Complex exceptions get proper human attention with full context.
+## Built with AI assistance
 
----
+Parts of the scaffolding, the React UI (generated with Lovable, then wired to the API) and the documentation were drafted with AI tools (Claude, Copilot). The architecture, the LLM-vs-code boundary, the concurrency fix and the test design are my own, and I can walk through any line.
 
-**Document Version**: 1.1.0
-**Last Updated**: 2026-08-18
-**Stack**: Python · FastAPI · LangChain · LangGraph · Groq · Supabase · Redis · React · TanStack · Railway
+## Context & credits
+
+SetuHaul Logistics is a fictional freight company; the drivers, shipments and warehouses are seed data. Deeper design notes are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## License
+
+MIT © Aman Kumar

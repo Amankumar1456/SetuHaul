@@ -60,3 +60,6 @@ node_modules/
 # Nitro build output
 .output/
 .wrangler/
+# Large media and scratch files (kept locally, not in git)
+*.mp4
+My Idea.pdf
