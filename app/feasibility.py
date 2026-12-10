@@ -157,35 +157,43 @@ def check_no_conflict_with_current_apt(
     slot_id: str
 ) -> tuple[bool, str | None]:
     """
-    Check if shipment doesn't already have a CONFIRMED appointment
-    for a different slot at this same time.
+    Check the shipment doesn't already hold a CONFIRMED appointment that
+    overlaps this slot's time window on a different slot.
+
+    A CONFIRMED appointment at a different time is NOT a conflict: that is the
+    normal state of a late truck, and booking the new slot supersedes it
+    (book_appointment marks the old one is_current=0).
     """
     try:
-        # Get the slot time
         slot_result = supabase.table("appointment_slots").select(
             "slot_start_ts, slot_end_ts"
         ).eq("slot_id", slot_id).execute()
-        
+
         if not slot_result.data:
             return False, "SLOT_NOT_FOUND"
-        
-        slot_start = slot_result.data[0]["slot_start_ts"]
-        slot_end = slot_result.data[0]["slot_end_ts"]
-        
-        # Check if shipment has CONFIRMED apt for same time on different slot
+
+        def _ts(v):
+            return datetime.fromisoformat(v.replace('Z', '+00:00'))
+
+        new_start = _ts(slot_result.data[0]["slot_start_ts"])
+        new_end = _ts(slot_result.data[0]["slot_end_ts"])
+
         current_apt = supabase.table("appointments").select(
             "appointment_id, slot_id, appointment_slots(slot_start_ts, slot_end_ts)"
         ).eq("shipment_id", shipment_id).eq(
             "appointment_status", "CONFIRMED"
-        ).is_("is_current", True).execute()
-        
-        if current_apt.data:
-            existing = current_apt.data[0]
+        ).eq("is_current", 1).execute()
+
+        for existing in current_apt.data or []:
             existing_slot_id = existing.get("slot_id")
-            if existing_slot_id and existing_slot_id != slot_id:
-                # Same shipment trying to book two slots at same time
-                return False, f"CONFLICT: already confirmed at slot {existing_slot_id}"
-        
+            window = existing.get("appointment_slots") or {}
+            if not existing_slot_id or existing_slot_id == slot_id or not window:
+                continue
+            overlaps = (_ts(window["slot_start_ts"]) < new_end
+                        and new_start < _ts(window["slot_end_ts"]))
+            if overlaps:
+                return False, f"CONFLICT: already confirmed at overlapping slot {existing_slot_id}"
+
         return True, None
     except Exception as e:
         return False, f"CONFLICT_CHECK_ERROR: {str(e)}"

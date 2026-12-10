@@ -9,8 +9,6 @@ load_dotenv()
 supabase_url = os.getenv("SUPABASE_URL")
 supabase_key = os.getenv("SUPABASE_KEY")
 
-print("SUPABASE_URL (repr):", repr(supabase_url))
-print("SUPABASE_KEY (repr):", repr(supabase_key))
 
 if not supabase_url or not supabase_key:
     raise RuntimeError("Missing SUPABASE_URL or SUPABASE_KEY in environment (.env).")
