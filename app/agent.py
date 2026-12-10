@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
@@ -39,7 +40,8 @@ def get_llm():
 
 SYSTEM_PROMPT = """You are SetuHaul's driver exception agent — an AI operations assistant for SetuHaul Logistics, a freight company operating across North and West India.
 
-TODAY: get the date from your end.
+CURRENT TIME: {now_ist}
+Use this as "now" when turning a stated delay ("2 hours late") into a revised ETA timestamp.
 
 YOUR JOB:
 - Help drivers who are delayed, broken down, or need to change their warehouse appointment
@@ -276,7 +278,9 @@ def build_dynamic_system_prompt(exception_type: ExceptionType = None) -> str:
     If exception_type is None, returns base prompt only.
     If exception_type is provided, appends exception-specific guidance.
     """
-    prompt = SYSTEM_PROMPT
+    IST = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime.now(IST).strftime("%Y-%m-%dT%H:%M:%S+05:30 (%A)")
+    prompt = SYSTEM_PROMPT.replace("{now_ist}", now_ist)
     
     if exception_type and exception_type in EXCEPTION_TYPE_GUIDANCE:
         prompt += "\n" + EXCEPTION_TYPE_GUIDANCE[exception_type]
@@ -298,7 +302,7 @@ def build_agent(system_prompt: str = None):
         system_prompt: Custom system prompt (default: base SYSTEM_PROMPT)
     """
     if system_prompt is None:
-        system_prompt = SYSTEM_PROMPT
+        system_prompt = build_dynamic_system_prompt()
     
     llm = get_llm()
     agent = create_react_agent(
